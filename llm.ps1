@@ -85,19 +85,28 @@ function Invoke-Setup {
     New-Item -ItemType Directory -Force -Path $LlamaDir | Out-Null
 
     Write-Host "Looking up latest llama.cpp release..."
-    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases/latest' -Headers @{ 'User-Agent' = 'local-llm-playground' }
+    # llama.cpp marks every build (e.g. "b10754") as a GitHub prerelease, so
+    # /releases/latest (which excludes prereleases) returns an empty stub.
+    # Walk the release list instead and use the newest one with real assets.
+    $releases = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10' -Headers @{ 'User-Agent' = 'local-llm-playground' }
 
-    $asset = $release.assets | Where-Object { $_.name -match 'win-cpu-x64' } | Select-Object -First 1
-    if (-not $asset) {
-        $asset = $release.assets | Where-Object { $_.name -match 'win.*avx2.*x64' } | Select-Object -First 1
+    $asset = $null
+    $release = $null
+    foreach ($r in $releases) {
+        $asset = $r.assets | Where-Object { $_.name -match 'win-cpu-x64' } | Select-Object -First 1
+        if (-not $asset) {
+            $asset = $r.assets | Where-Object { $_.name -match 'win.*avx2.*x64' } | Select-Object -First 1
+        }
+        if (-not $asset) {
+            $asset = $r.assets | Where-Object { $_.name -match '\.zip$' -and $_.name -match 'win' } | Select-Object -First 1
+        }
+        if ($asset) { $release = $r; break }
     }
     if (-not $asset) {
-        $asset = $release.assets | Where-Object { $_.name -match '\.zip$' -and $_.name -match 'win' } | Select-Object -First 1
-    }
-    if (-not $asset) {
-        Write-Host "Could not find a Windows CPU build in the latest release. Check https://github.com/ggml-org/llama.cpp/releases manually." -ForegroundColor Red
+        Write-Host "Could not find a Windows CPU build in the last 10 releases. Check https://github.com/ggml-org/llama.cpp/releases manually." -ForegroundColor Red
         exit 1
     }
+    Write-Host "Using release $($release.tag_name)"
 
     $zipPath = Join-Path $LlamaDir $asset.name
     Write-Host "Downloading $($asset.name) ($([math]::Round($asset.size/1MB,1)) MB)..."
