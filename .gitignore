@@ -1,0 +1,7 @@
+# Downloaded model weights - large, regenerable via `.\llm.ps1 pull <name>`
+/models/*
+!/models/.gitkeep
+
+# Downloaded llama.cpp runtime - regenerable via `.\llm.ps1 setup`
+/tools/*
+!/tools/.gitkeep
