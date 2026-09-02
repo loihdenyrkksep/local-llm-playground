@@ -192,7 +192,7 @@ function Invoke-Run([string]$name, [string[]]$extraArgs) {
     }
 
     Write-Host "Starting $($m.name) (threads=$threads, ctx=$ctx, gpu-layers=$gpuLayers). Type /bye or Ctrl+C to exit." -ForegroundColor Cyan
-    & $llamaCli -m $modelPath -cnv -t $threads -c $ctx -ngl $gpuLayers
+    & $llamaCli -m $modelPath -t $threads -c $ctx -ngl $gpuLayers
 }
 
 switch ($Command) {
