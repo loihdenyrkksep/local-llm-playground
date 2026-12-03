@@ -71,3 +71,21 @@ removes that model; nothing else depends on it.
 - Everything runs on CPU by default. If you have an NVIDIA GPU and a CUDA
   build of llama.cpp, you can pass `-GpuLayers` to offload some layers.
 - Type `/bye` or press Ctrl+C to exit a chat session.
+
+## Embeddings
+
+```
+.\llm.bat embed qwen2.5-1.5b "The quick brown fox jumps" -Slice 1:4
+```
+
+Prints a float vector (JSON) for the text to stdout; status goes to stderr.
+It starts `llama-server --embeddings` on a free local port, queries it once, and stops it.
+
+- `-Slice start:end` — embed only that slice of the sentence (word indices, 0-based, end exclusive; either side optional)
+- `-Pooling mean|last|cls|none` — default `mean` (`cls` for bge-base, set via `pooling` in `models.json`); `none` returns one vector per token (a matrix)
+- `-NoNormalize` — skip L2 normalisation (default is normalised)
+- `-Format json|csv`, `-Out <file>` — output format / write to a file
+
+Note: these are the model's final hidden states, pooled — a contextual phrase embedding,
+not the raw token-embedding-table lookup. Qwen is a chat model, not a trained sentence-embedding
+model, so similarity quality is mediocre versus a dedicated embedding GGUF (which you can add to `models.json`).

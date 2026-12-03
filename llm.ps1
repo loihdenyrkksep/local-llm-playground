@@ -1,7 +1,7 @@
 #requires -version 5.1
 <#
   local-llm-playground CLI
-  Subcommands: list | setup | pull <name> | remove <name> | run <name> [options]
+  Subcommands: list | setup | pull <name> | remove <name> | run <name> [options] | embed <name> "text" [options]
 #>
 
 param(
@@ -51,16 +51,27 @@ Usage:
   .\llm.ps1 pull <name>            Download a model into models\<name>\
   .\llm.ps1 remove <name>          Delete a downloaded model folder
   .\llm.ps1 run <name> [options]   Run interactive chat with a downloaded model
+  .\llm.ps1 embed <name> "text" [options]
+                                   Print an embedding vector (float array) for the text
 
 Run options (all optional, tuned for limited hardware by default):
   -Threads <n>     CPU threads to use (default: CPU count - 1, min 1)
   -Ctx <n>         Context window size in tokens (default: 2048)
   -GpuLayers <n>   Layers to offload to GPU if you have one (default: 0 = CPU only)
 
+Embed options (all optional):
+  -Slice <s:e>     Embed only words s..e of the text (0-based, end exclusive, e.g. 1:4)
+  -Pooling <p>     mean | last | cls | none (default: mean; 'none' = one vector per token)
+  -NoNormalize     Skip L2 normalisation of the vector
+  -Format <f>      json (default) | csv
+  -Out <file>      Write the vector(s) to a file instead of stdout
+  -Threads <n>     CPU threads to use
+
 Examples:
   .\llm.ps1 pull qwen2.5-0.5b
   .\llm.ps1 run qwen2.5-0.5b
   .\llm.ps1 run qwen2.5-0.5b -Ctx 1024 -Threads 2
+  .\llm.ps1 embed bge-base "The quick brown fox jumps" -Slice 1:4
 "@ | Write-Host
 }
 
@@ -195,8 +206,91 @@ function Invoke-Run([string]$name, [string[]]$extraArgs) {
     & $llamaCli -m $modelPath -t $threads -c $ctx -ngl $gpuLayers
 }
 
+function Invoke-Embed([string]$name, [string[]]$extraArgs) {
+    $m = Find-ModelEntry $name
+    $modelPath = Join-Path (Join-Path $ModelsDir $m.name) $m.file
+    if (-not (Test-Path $modelPath)) {
+        Write-Host "Model not downloaded yet. Run '.\llm.ps1 pull $($m.name)' first." -ForegroundColor Red
+        exit 1
+    }
+    $server = (Get-ChildItem -Path $LlamaDir -Filter 'llama-server.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if (-not $server) {
+        Write-Host "llama.cpp is not installed yet. Run '.\llm.ps1 setup' first." -ForegroundColor Yellow
+        exit 1
+    }
+
+    $text = $null; $slice = $null; $pooling = if ($m.pooling) { $m.pooling } else { 'mean' }; $normalize = $true
+    $format = 'json'; $outFile = $null
+    $threads = [Math]::Max(1, [Environment]::ProcessorCount - 1)
+    for ($i = 0; $i -lt $extraArgs.Count; $i++) {
+        switch ($extraArgs[$i]) {
+            '-Slice'       { $slice     = $extraArgs[++$i] }
+            '-Pooling'     { $pooling   = $extraArgs[++$i] }
+            '-NoNormalize' { $normalize = $false }
+            '-Format'      { $format    = $extraArgs[++$i] }
+            '-Out'         { $outFile   = $extraArgs[++$i] }
+            '-Threads'     { $threads   = [int]$extraArgs[++$i] }
+            default        { if ($null -eq $text) { $text = $extraArgs[$i] } }
+        }
+    }
+    if (-not $text) { Write-Host 'Usage: .\llm.ps1 embed <name> "text" [-Slice start:end] [-Pooling mean|last|cls|none] [-NoNormalize] [-Format json|csv] [-Out file]' -ForegroundColor Red; exit 1 }
+    if ($pooling -and $pooling -notin 'mean','last','cls','none') { Write-Host "Invalid -Pooling '$pooling'." -ForegroundColor Red; exit 1 }
+
+    # -Slice start:end selects words (0-based, end exclusive; either side may be empty).
+    if ($slice) {
+        if ($slice -notmatch '^(\d*):(\d*)$') { Write-Host "-Slice must look like start:end (word indices), e.g. 2:5" -ForegroundColor Red; exit 1 }
+        $words = @($text -split '\s+' | Where-Object { $_ })
+        $s = if ($Matches[1] -ne '') { [int]$Matches[1] } else { 0 }
+        $e = if ($Matches[2] -ne '') { [Math]::Min([int]$Matches[2], $words.Count) } else { $words.Count }
+        if ($s -ge $e) { Write-Host "Slice $slice selects no words (sentence has $($words.Count))." -ForegroundColor Red; exit 1 }
+        $text = $words[$s..($e - 1)] -join ' '
+    }
+    [Console]::Error.WriteLine("Embedding text: `"$text`" (pooling=$pooling)")
+
+    # llama.cpp ships no standalone embedding tool in this build, so start llama-server
+    # in embeddings mode on a free local port, query it once, and shut it down.
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $listener.Start(); $port = $listener.LocalEndpoint.Port; $listener.Stop()
+    $log = Join-Path ([IO.Path]::GetTempPath()) "llm-embed-$port.log"
+    $srvArgs = @('-m', $modelPath, '--embeddings', '--embd-normalize', $(if ($normalize) { '2' } else { '-1' }),
+                 '--host', '127.0.0.1', '--port', $port, '-t', $threads, '-c', 2048)
+    if ($pooling) { $srvArgs += @('--pooling', $pooling) }
+    $proc = Start-Process -FilePath $server.FullName -ArgumentList $srvArgs -PassThru -WindowStyle Hidden -RedirectStandardError $log -RedirectStandardOutput "$log.out"
+    try {
+        $base = "http://127.0.0.1:$port"
+        $ready = $false
+        for ($t = 0; $t -lt 120; $t++) {
+            if ($proc.HasExited) { break }
+            try { if ((Invoke-RestMethod "$base/health" -TimeoutSec 2).status -eq 'ok') { $ready = $true; break } } catch { }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $ready) { Write-Host "llama-server failed to start. See $log" -ForegroundColor Red; exit 1 }
+
+        $body = @{ content = $text } | ConvertTo-Json -Compress
+        $resp = Invoke-RestMethod -Uri "$base/embedding" -Method Post -Body ([Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json'
+        $emb = @($resp)[0].embedding
+        # Pooled result is one vector; pooling=none gives one vector per token.
+        $vectors = @(if ($emb[0] -is [array]) { foreach ($row in $emb) { ,@($row) } } else { ,@($emb) })
+
+        $lines = @(foreach ($v in $vectors) {
+            if ($format -eq 'csv') { ($v | ForEach-Object { ([double]$_).ToString("R", [Globalization.CultureInfo]::InvariantCulture) }) -join ',' }
+            else { '[' + (($v | ForEach-Object { ([double]$_).ToString("R", [Globalization.CultureInfo]::InvariantCulture) }) -join ', ') + ']' }
+        })
+        $result = if ($format -eq 'json' -and $vectors.Count -eq 1) { $lines[0] } elseif ($format -eq 'json') { '[' + ($lines -join ",`n") + ']' } else { $lines -join "`n" }
+        if ($outFile) { Set-Content -Path $outFile -Value $result -Encoding UTF8; Write-Host "Saved $($vectors.Count) vector(s) x $($vectors[0].Count) dims to $outFile" -ForegroundColor Green }
+        else { Write-Output $result; [Console]::Error.WriteLine("($($vectors.Count) vector(s) x $($vectors[0].Count) dims)") }
+    } finally {
+        if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+        Remove-Item $log, "$log.out" -ErrorAction SilentlyContinue
+    }
+}
+
 switch ($Command) {
     'list'   { Invoke-List }
+    'embed'  {
+        if (-not $ModelName) { Write-Host 'Usage: .\llm.ps1 embed <name> "text" [options]' -ForegroundColor Red; exit 1 }
+        Invoke-Embed $ModelName $Rest
+    }
     'setup'  { Invoke-Setup }
     'pull'   {
         if (-not $ModelName) { Write-Host "Usage: .\llm.ps1 pull <name>" -ForegroundColor Red; exit 1 }

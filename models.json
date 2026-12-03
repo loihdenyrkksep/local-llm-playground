@@ -39,6 +39,23 @@
       "size": "~390MB",
       "ram": "~700MB",
       "description": "Extremely small model, works on almost any machine, limited capability."
+    },
+    {
+      "name": "bge-base",
+      "repo": "CompendiumLabs/bge-base-en-v1.5-gguf",
+      "file": "bge-base-en-v1.5-q8_0.gguf",
+      "pooling": "cls",
+      "size": "~118MB",
+      "ram": "~300MB",
+      "description": "Embedding-only model (use with 'embed', not 'run'). Pools with CLS."
+    },
+    {
+      "name": "nomic-embed",
+      "repo": "nomic-ai/nomic-embed-text-v1.5-GGUF",
+      "file": "nomic-embed-text-v1.5.Q8_0.gguf",
+      "size": "~146MB",
+      "ram": "~350MB",
+      "description": "Embedding-only model (use with 'embed', not 'run'). Prefix text with 'search_document: ' or 'search_query: '."
     }
   ]
 }
